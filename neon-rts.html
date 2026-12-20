@@ -1,0 +1,1220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Neon RTS</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: #04060c;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  #game { position: fixed; inset: 0; display: block; touch-action: none; }
+  #topbar {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 5;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding: calc(8px + env(safe-area-inset-top)) 12px 8px 12px;
+    pointer-events: none;
+  }
+  .panel {
+    background: rgba(8, 14, 26, 0.82); border: 1px solid rgba(34, 230, 255, 0.35);
+    border-radius: 10px; padding: 8px 12px; color: #bff6ff; font-size: 15px; font-weight: 600;
+  }
+  #mineral-display { color: #ffd166; border-color: rgba(255, 209, 102, 0.4); }
+  #sel-info { min-width: 70px; text-align: right; }
+  #hint {
+    position: fixed; top: calc(64px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 6;
+    background: rgba(8, 14, 26, 0.92); border: 1px solid rgba(77, 255, 136, 0.5);
+    color: #4dff88; padding: 8px 14px; border-radius: 10px; font-size: 13px;
+    display: none; pointer-events: none; text-align: center; max-width: 90vw;
+  }
+  #dock {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 5;
+    display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom)) 8px;
+    background: linear-gradient(to top, rgba(4, 8, 16, 0.95), rgba(4, 8, 16, 0.65));
+    border-top: 1px solid rgba(34, 230, 255, 0.18);
+  }
+  #dock button {
+    min-height: 48px; min-width: 64px; padding: 0 14px;
+    font-size: 14px; font-weight: 700; color: #bff6ff;
+    background: rgba(12, 22, 40, 0.95); border: 1px solid rgba(34, 230, 255, 0.45);
+    border-radius: 12px; touch-action: none; cursor: pointer;
+  }
+  #dock button:active { transform: scale(0.95); background: rgba(34, 230, 255, 0.25); }
+  #dock button.ctx { color: #4dff88; border-color: rgba(77, 255, 136, 0.5); display: none; }
+  #dock button.disabled { opacity: 0.35; }
+  #btn-mode { color: #ff9ecb; border-color: rgba(255, 158, 203, 0.5); }
+  #overlay {
+    position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 24px;
+    background: rgba(2, 4, 10, 0.85);
+  }
+  #overlay.hidden { display: none; }
+  #overlay-title { font-size: 52px; font-weight: 900; letter-spacing: 6px; }
+  #overlay-title.victory { color: #22e6ff; text-shadow: 0 0 30px rgba(34,230,255,0.8); }
+  #overlay-title.defeat { color: #ff2a4d; text-shadow: 0 0 30px rgba(255,42,77,0.8); }
+  #overlay-sub { color: #9ab; font-size: 16px; }
+  #btn-replay {
+    min-height: 56px; padding: 0 36px; font-size: 20px; font-weight: 800;
+    color: #04121a; background: #22e6ff; border: none; border-radius: 14px;
+  }
+  #btn-replay:active { transform: scale(0.96); }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="topbar">
+  <div class="panel" id="mineral-display">&#9670; <span id="mineral-count">150</span></div>
+  <div class="panel" id="sel-info"></div>
+</div>
+<div id="hint"></div>
+<div id="dock">
+  <button id="btn-army">&#9876; Army</button>
+  <button id="btn-worker">&#9939; Worker</button>
+  <button id="btn-train-worker" class="ctx">Train Worker (50)</button>
+  <button id="btn-build" class="ctx">Build Barracks (150)</button>
+  <button id="btn-train-marine" class="ctx">Train Marine (50)</button>
+  <button id="btn-mode">Mode: MOVE</button>
+</div>
+<div id="overlay" class="hidden">
+  <div id="overlay-title"></div>
+  <div id="overlay-sub"></div>
+  <button id="btn-replay">Play Again</button>
+</div>
+<script>
+(() => {
+'use strict';
+
+const WORLD_W = 1000, WORLD_H = 700;
+const PLAYER = 0, ENEMY = 1;
+const UNIT_CAP = 40;
+const COLORS = {
+  0: { main: '#22e6ff' },
+  1: { main: '#ff2a4d' },
+};
+const NEUTRAL = '#ffd166';
+const STATS = {
+  hq:       { radius: 36, hp: 1500 },
+  barracks: { radius: 26, hp: 800, buildTime: 10, cost: 150 },
+  site:     { radius: 26, hp: 300 },
+  worker:   { radius: 9,  hp: 45, speed: 75, cost: 50, trainTime: 6 },
+  marine:   { radius: 10, hp: 60, speed: 92, cost: 50, trainTime: 7, damage: 9, range: 140, attackRate: 0.85 },
+  mineral:  { radius: 16, amount: 500 },
+};
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const el = {
+  minerals: document.getElementById('mineral-count'),
+  selInfo: document.getElementById('sel-info'),
+  hint: document.getElementById('hint'),
+  btnArmy: document.getElementById('btn-army'),
+  btnWorker: document.getElementById('btn-worker'),
+  btnTrainWorker: document.getElementById('btn-train-worker'),
+  btnBuild: document.getElementById('btn-build'),
+  btnTrainMarine: document.getElementById('btn-train-marine'),
+  btnMode: document.getElementById('btn-mode'),
+  overlay: document.getElementById('overlay'),
+  overlayTitle: document.getElementById('overlay-title'),
+  overlaySub: document.getElementById('overlay-sub'),
+  btnReplay: document.getElementById('btn-replay'),
+};
+
+const view = { dpr: 1, scale: 1, ox: 0, oy: 0, cw: 0, ch: 0 };
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = window.innerWidth, h = window.innerHeight;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  canvas.style.width = w + 'px';
+  canvas.style.height = h + 'px';
+  const scale = Math.min(w / WORLD_W, h / WORLD_H);
+  view.dpr = dpr; view.scale = scale;
+  view.ox = (w - WORLD_W * scale) / 2;
+  view.oy = (h - WORLD_H * scale) / 2;
+  view.cw = w; view.ch = h;
+}
+window.addEventListener('resize', resize);
+
+let entities = [];
+const byId = new Map();
+let particles = [], tracers = [], markers = [], floaters = [];
+let nextId = 1;
+const minerals = [150, 150];
+let selected = new Set();
+let mode = 'move';
+let placing = null;
+let ghost = null;
+let ptr = null;
+let gameOver = null;
+let simTime = 0;
+let hintTimer = 0;
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const rand = (a, b) => a + Math.random() * (b - a);
+function teamColor(t) { return t === PLAYER ? COLORS[PLAYER].main : t === ENEMY ? COLORS[ENEMY].main : NEUTRAL; }
+
+function addEntity(e) { entities.push(e); byId.set(e.id, e); return e; }
+function removeDead() {
+  if (!entities.some(e => e.dead)) return;
+  entities = entities.filter(e => {
+    if (e.dead) { byId.delete(e.id); selected.delete(e.id); return false; }
+    return true;
+  });
+}
+function selectedEntities() {
+  const out = [];
+  for (const id of selected) { const e = byId.get(id); if (e && !e.dead) out.push(e); }
+  return out;
+}
+function countUnits(team) {
+  let n = 0;
+  for (const e of entities) if (!e.dead && e.team === team && (e.type === 'worker' || e.type === 'marine')) n++;
+  return n;
+}
+
+class Entity {
+  constructor(type, team, x, y) {
+    this.id = nextId++;
+    this.type = type;
+    this.team = team;
+    this.x = x; this.y = y;
+    this.cfg = STATS[type];
+    this.radius = this.cfg.radius;
+    this.maxHp = this.cfg.hp || 1;
+    this.hp = this.maxHp;
+    this.dead = false;
+    this.facing = team === ENEMY ? Math.PI : 0;
+  }
+  damage(n) {
+    if (this.dead || this.type === 'mineral') return;
+    this.hp -= n;
+    if (this.hp <= 0) { this.hp = 0; this.dead = true; onDeath(this); }
+  }
+  update(dt) {}
+}
+
+function moveToward(e, tx, ty, dt, stopDist) {
+  const dx = tx - e.x, dy = ty - e.y;
+  const d = Math.hypot(dx, dy);
+  if (d <= stopDist) return true;
+  const step = Math.min(e.cfg.speed * dt, d - stopDist);
+  e.x += (dx / d) * step;
+  e.y += (dy / d) * step;
+  e.facing = Math.atan2(dy, dx);
+  return false;
+}
+
+function nearestPatch(x, y) {
+  let best = null, bd = Infinity;
+  for (const e of entities) {
+    if (e.type !== 'mineral' || e.dead || e.amount <= 0) continue;
+    const d = Math.hypot(e.x - x, e.y - y);
+    if (d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+function nearestHQ(team, x, y) {
+  let best = null, bd = Infinity;
+  for (const e of entities) {
+    if (e.type !== 'hq' || e.dead || e.team !== team) continue;
+    const d = Math.hypot(e.x - x, e.y - y);
+    if (d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+function nearestEnemy(e, range) {
+  let best = null, bd = range;
+  for (const o of entities) {
+    if (o.dead || o.type === 'mineral' || o.team === e.team || o.team === -1) continue;
+    const d = Math.hypot(o.x - e.x, o.y - e.y);
+    if (d < bd) { bd = d; best = o; }
+  }
+  return best;
+}
+
+class Worker extends Entity {
+  constructor(team, x, y) {
+    super('worker', team, x, y);
+    this.carry = 0;
+    this.state = 'idle';
+    this.patchId = 0;
+    this.siteId = 0;
+    this.tx = x; this.ty = y;
+    this.mining = 0;
+  }
+  orderMove(x, y) { this.state = 'move'; this.tx = x; this.ty = y; }
+  orderMine(p) { this.patchId = p.id; this.state = 'toPatch'; }
+  orderBuild(s) { this.siteId = s.id; this.state = 'toSite'; }
+  update(dt) {
+    switch (this.state) {
+      case 'idle':
+        if (this.carry > 0) this.state = 'toHQ';
+        break;
+      case 'move':
+        if (moveToward(this, this.tx, this.ty, dt, 2)) this.state = 'idle';
+        break;
+      case 'toPatch': {
+        let p = byId.get(this.patchId);
+        if (!p || p.dead) {
+          p = nearestPatch(this.x, this.y);
+          if (!p) { this.state = this.carry > 0 ? 'toHQ' : 'idle'; break; }
+          this.patchId = p.id;
+        }
+        if (moveToward(this, p.x, p.y, dt, p.radius + this.radius + 4)) {
+          this.state = 'mining'; this.mining = 0;
+        }
+        break;
+      }
+      case 'mining': {
+        const p = byId.get(this.patchId);
+        if (!p || p.dead) { this.state = this.carry > 0 ? 'toHQ' : 'idle'; break; }
+        this.mining += dt;
+        if (Math.random() < dt * 5) {
+          particle(p.x + rand(-10, 10), p.y + rand(-10, 10), rand(-8, 8), rand(-30, -10), 0.4, 1.6, NEUTRAL);
+        }
+        if (this.mining >= 2) {
+          const n = Math.min(10, p.amount);
+          p.amount -= n;
+          this.carry += n;
+          this.mining = 0;
+          if (p.amount <= 0) { p.dead = true; burst(p.x, p.y, NEUTRAL, 8); }
+          this.state = 'toHQ';
+        }
+        break;
+      }
+      case 'toHQ': {
+        const hq = nearestHQ(this.team, this.x, this.y);
+        if (!hq) { this.state = 'idle'; break; }
+        if (moveToward(this, hq.x, hq.y, dt, hq.radius + this.radius + 6)) {
+          if (this.carry > 0) {
+            minerals[this.team] += this.carry;
+            floater(this.x, this.y - 16, '+' + this.carry, NEUTRAL);
+            this.carry = 0;
+          }
+          let p = byId.get(this.patchId);
+          if (!p || p.dead) p = nearestPatch(this.x, this.y);
+          if (p) { this.patchId = p.id; this.state = 'toPatch'; }
+          else this.state = 'idle';
+        }
+        break;
+      }
+      case 'toSite': {
+        const s = byId.get(this.siteId);
+        if (!s || s.dead) { this.state = 'idle'; break; }
+        if (moveToward(this, s.x, s.y, dt, s.radius + this.radius + 6)) this.state = 'build';
+        break;
+      }
+      case 'build': {
+        const s = byId.get(this.siteId);
+        if (!s || s.dead) { this.state = 'idle'; break; }
+        if (dist(this, s) > s.radius + this.radius + 16) { this.state = 'toSite'; break; }
+        s.progress += dt / STATS.barracks.buildTime;
+        if (Math.random() < dt * 8) {
+          particle(s.x + rand(-20, 20), s.y + rand(-20, 20), rand(-10, 10), rand(-40, -10), 0.4, 1.8, teamColor(this.team));
+        }
+        if (s.progress >= 1) { s.finish(); this.state = 'idle'; }
+        break;
+      }
+    }
+  }
+}
+
+class Marine extends Entity {
+  constructor(team, x, y) {
+    super('marine', team, x, y);
+    this.order = null;
+    this.targetId = 0;
+    this.cool = rand(0, 0.4);
+    this.anchor = null;
+  }
+  orderMove(x, y) { this.order = { type: 'move', x, y }; this.anchor = { x, y }; this.targetId = 0; }
+  orderAttackMove(x, y) { this.order = { type: 'attackMove', x, y }; this.anchor = { x, y }; this.targetId = 0; }
+  orderAttack(t) { this.order = { type: 'attack', id: t.id }; this.targetId = t.id; this.anchor = null; }
+  update(dt) {
+    this.cool -= dt;
+    let t = this.targetId ? byId.get(this.targetId) : null;
+    if (t && t.dead) t = null;
+
+    if (this.order && this.order.type === 'attack') {
+      const ot = byId.get(this.order.id);
+      if (!ot || ot.dead) { this.order = null; this.targetId = 0; t = null; }
+      else { t = ot; this.targetId = ot.id; }
+    }
+
+    if (!t) {
+      const range = this.order && this.order.type === 'attackMove' ? 260 : 190;
+      t = nearestEnemy(this, range);
+      if (t) {
+        this.targetId = t.id;
+        if (!this.order) this.anchor = { x: this.x, y: this.y };
+      }
+    }
+
+    if (t && this.anchor && (!this.order || this.order.type !== 'attack')) {
+      if (Math.hypot(this.x - this.anchor.x, this.y - this.anchor.y) > 320) {
+        t = null; this.targetId = 0;
+      }
+    }
+
+    if (t) {
+      const d = dist(this, t);
+      const stop = this.cfg.range * 0.85;
+      if (d > stop) {
+        moveToward(this, t.x, t.y, dt, stop);
+      } else {
+        this.facing = Math.atan2(t.y - this.y, t.x - this.x);
+        if (this.cool <= 0) fireWeapon(this, t);
+      }
+      return;
+    }
+
+    if (this.order && (this.order.type === 'move' || this.order.type === 'attackMove')) {
+      if (moveToward(this, this.order.x, this.order.y, dt, 6)) this.order = null;
+    }
+  }
+}
+
+class ProductionBuilding extends Entity {
+  constructor(type, team, x, y) {
+    super(type, team, x, y);
+    this.queue = [];
+  }
+  update(dt) {
+    if (this.queue.length) {
+      const job = this.queue[0];
+      job.time += dt;
+      if (job.time >= job.duration) {
+        this.queue.shift();
+        spawnUnit(job.type, this);
+      }
+    }
+  }
+}
+class HQ extends ProductionBuilding {
+  constructor(team, x, y) { super('hq', team, x, y); }
+}
+class Barracks extends ProductionBuilding {
+  constructor(team, x, y) { super('barracks', team, x, y); }
+}
+class Site extends Entity {
+  constructor(team, x, y, kind) {
+    super('site', team, x, y);
+    this.kind = kind;
+    this.radius = STATS[kind].radius;
+    this.maxHp = STATS[kind].hp;
+    this.hp = Math.round(this.maxHp * 0.4);
+    this.progress = 0;
+  }
+  finish() {
+    this.dead = true;
+    addEntity(new Barracks(this.team, this.x, this.y));
+    burst(this.x, this.y, teamColor(this.team), 18);
+  }
+}
+class MineralPatch extends Entity {
+  constructor(x, y) {
+    super('mineral', -1, x, y);
+    this.amount = STATS.mineral.amount;
+    this.maxAmount = this.amount;
+  }
+}
+
+function spawnUnit(type, b) {
+  const dir = b.team === PLAYER ? 1 : -1;
+  const x = b.x + dir * (b.radius + 18);
+  const y = b.y + rand(-14, 14);
+  if (type === 'worker') addEntity(new Worker(b.team, x, y));
+  else addEntity(new Marine(b.team, x, y));
+  burst(x, y, teamColor(b.team), 6);
+}
+
+function fireWeapon(a, t) {
+  a.cool = a.cfg.attackRate;
+  const col = teamColor(a.team);
+  const mx = a.x + Math.cos(a.facing) * (a.radius + 4);
+  const my = a.y + Math.sin(a.facing) * (a.radius + 4);
+  tracers.push({ x1: mx, y1: my, x2: t.x, y2: t.y, life: 0.12, max: 0.12, color: col });
+  for (let i = 0; i < 3; i++) {
+    const ang = a.facing + rand(-0.4, 0.4);
+    particle(mx, my, Math.cos(ang) * rand(40, 90), Math.sin(ang) * rand(40, 90), 0.15, 2, col);
+  }
+  t.damage(a.cfg.damage);
+  for (let i = 0; i < 4; i++) {
+    particle(t.x + rand(-6, 6), t.y + rand(-6, 6), rand(-50, 50), rand(-50, 50), 0.25, 1.8, '#ffb35c');
+  }
+}
+
+function onDeath(e) {
+  const col = teamColor(e.team);
+  const n = e.type === 'hq' ? 46 : (e.type === 'barracks' || e.type === 'site') ? 26 : 12;
+  burst(e.x, e.y, col, n);
+  burst(e.x, e.y, '#ffb35c', Math.floor(n / 2));
+  selected.delete(e.id);
+  updateActionBar();
+}
+
+function particle(x, y, vx, vy, life, size, color) {
+  if (particles.length > 500) return;
+  particles.push({ x, y, vx, vy, life, max: life, size, color });
+}
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = rand(30, 150);
+    particle(x, y, Math.cos(a) * sp, Math.sin(a) * sp, rand(0.35, 0.8), rand(1.5, 3.5), color);
+  }
+}
+function floater(x, y, text, color) {
+  floaters.push({ x, y, text, color, life: 1, max: 1 });
+}
+function marker(x, y, type) {
+  markers.push({ x, y, type, life: 0.9, max: 0.9 });
+}
+function showHint(text, seconds) {
+  el.hint.textContent = text;
+  el.hint.style.display = 'block';
+  hintTimer = seconds;
+}
+
+function formationSlots(n, x, y) {
+  const slots = [];
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const spacing = 30;
+  for (let i = 0; i < n; i++) {
+    const row = Math.floor(i / cols), col = i % cols;
+    slots.push({
+      x: clamp(x + (col - (cols - 1) / 2) * spacing, 20, WORLD_W - 20),
+      y: clamp(y + (row - (rows - 1) / 2) * spacing, 20, WORLD_H - 20),
+    });
+  }
+  return slots;
+}
+function formationMove(units, x, y) {
+  const slots = formationSlots(units.length, x, y);
+  units.forEach((u, i) => u.orderMove(slots[i].x, slots[i].y));
+}
+
+function canPlace(x, y, r) {
+  if (x < r + 8 || y < r + 8 || x > WORLD_W - r - 8 || y > WORLD_H - r - 8) return false;
+  for (const e of entities) {
+    if (e.dead) continue;
+    if (e.type === 'mineral') {
+      if (Math.hypot(e.x - x, e.y - y) < r + e.radius + 8) return false;
+    } else if (e.type === 'hq' || e.type === 'barracks' || e.type === 'site') {
+      if (Math.hypot(e.x - x, e.y - y) < r + e.radius + 14) return false;
+    }
+  }
+  return true;
+}
+function findBuildSpot(cx, cy) {
+  for (let r = 0; r < 300; r += 28) {
+    for (let a = 0; a < Math.PI * 2; a += Math.PI / 8) {
+      const x = clamp(cx + Math.cos(a) * r, 40, WORLD_W - 40);
+      const y = clamp(cy + Math.sin(a) * r, 40, WORLD_H - 40);
+      if (canPlace(x, y, STATS.barracks.radius)) return { x, y };
+    }
+  }
+  return null;
+}
+
+const ai = { think: 0, attackTimer: 28 };
+function updateAI(dt) {
+  ai.think -= dt;
+  ai.attackTimer -= dt;
+
+  if (ai.think <= 0) {
+    ai.think = 1.5;
+    const hq = entities.find(e => e.type === 'hq' && e.team === ENEMY && !e.dead);
+    if (!hq) return;
+    const workers = entities.filter(e => e.type === 'worker' && e.team === ENEMY && !e.dead);
+    const marines = entities.filter(e => e.type === 'marine' && e.team === ENEMY && !e.dead);
+    const rack = entities.find(e => e.type === 'barracks' && e.team === ENEMY && !e.dead);
+    const site = entities.find(e => e.type === 'site' && e.team === ENEMY && !e.dead);
+
+    for (const w of workers) {
+      if (w.state === 'idle') {
+        const p = nearestPatch(w.x, w.y);
+        if (p) w.orderMine(p);
+      }
+    }
+
+    if (!rack && !site && minerals[ENEMY] >= STATS.barracks.cost) {
+      const spot = findBuildSpot(hq.x - 150, hq.y);
+      const w = workers.find(w => w.state !== 'build' && w.state !== 'toSite') || workers[0];
+      if (spot && w) {
+        minerals[ENEMY] -= STATS.barracks.cost;
+        const s = addEntity(new Site(ENEMY, spot.x, spot.y, 'barracks'));
+        w.orderBuild(s);
+      }
+    }
+
+    if (workers.length < 8 && hq.queue.length < 2 && minerals[ENEMY] >= STATS.worker.cost) {
+      minerals[ENEMY] -= STATS.worker.cost;
+      hq.queue.push({ type: 'worker', time: 0, duration: STATS.worker.trainTime });
+    }
+
+    if (rack && rack.queue.length < 3 && marines.length < 16 && minerals[ENEMY] >= STATS.marine.cost) {
+      minerals[ENEMY] -= STATS.marine.cost;
+      rack.queue.push({ type: 'marine', time: 0, duration: STATS.marine.trainTime });
+    }
+  }
+
+  if (ai.attackTimer <= 0) {
+    ai.attackTimer = rand(25, 30);
+    const army = entities.filter(e => e.type === 'marine' && e.team === ENEMY && !e.dead);
+    const target = entities.find(e => e.type === 'hq' && e.team === PLAYER && !e.dead);
+    if (army.length && target) {
+      const slots = formationSlots(army.length, target.x, target.y);
+      army.forEach((m, i) => m.orderAttackMove(slots[i].x, slots[i].y));
+    }
+  }
+}
+
+function separate() {
+  const movers = [], solids = [];
+  for (const e of entities) {
+    if (e.dead) continue;
+    if (e.type === 'worker' || e.type === 'marine') movers.push(e);
+    else if (e.type === 'hq' || e.type === 'barracks' || e.type === 'site') solids.push(e);
+  }
+  for (let i = 0; i < movers.length; i++) {
+    const a = movers[i];
+    for (let j = i + 1; j < movers.length; j++) {
+      const b = movers[j];
+      let dx = b.x - a.x, dy = b.y - a.y;
+      let d = Math.hypot(dx, dy);
+      if (d < 0.01) { dx = rand(-1, 1); dy = rand(-1, 1); d = Math.hypot(dx, dy); }
+      const min = a.radius + b.radius + 6;
+      if (d < min) {
+        const push = (min - d) / 2;
+        dx /= d; dy /= d;
+        a.x -= dx * push; a.y -= dy * push;
+        b.x += dx * push; b.y += dy * push;
+      }
+    }
+    for (const s of solids) {
+      const dx = a.x - s.x, dy = a.y - s.y;
+      const d = Math.hypot(dx, dy) || 0.01;
+      const min = a.radius + s.radius + 4;
+      if (d < min) {
+        a.x = s.x + (dx / d) * min;
+        a.y = s.y + (dy / d) * min;
+      }
+    }
+    a.x = clamp(a.x, a.radius, WORLD_W - a.radius);
+    a.y = clamp(a.y, a.radius, WORLD_H - a.radius);
+  }
+}
+
+function checkEnd() {
+  if (gameOver) return;
+  const pHQ = entities.some(e => e.type === 'hq' && e.team === PLAYER && !e.dead);
+  const eHQ = entities.some(e => e.type === 'hq' && e.team === ENEMY && !e.dead);
+  if (!pHQ) endGame('defeat');
+  else if (!eHQ) endGame('victory');
+}
+function endGame(result) {
+  gameOver = result;
+  el.overlayTitle.textContent = result === 'victory' ? 'VICTORY' : 'DEFEAT';
+  el.overlayTitle.className = result;
+  el.overlaySub.textContent = result === 'victory'
+    ? 'Enemy Command Center destroyed.'
+    : 'Your Command Center has fallen.';
+  el.overlay.classList.remove('hidden');
+}
+
+function update(dt) {
+  simTime += dt;
+  for (const e of entities) e.update(dt);
+  removeDead();
+  separate();
+  updateAI(dt);
+
+  for (const p of particles) {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 1 - 2.5 * dt; p.vy *= 1 - 2.5 * dt;
+    p.life -= dt;
+  }
+  particles = particles.filter(p => p.life > 0);
+  for (const t of tracers) t.life -= dt;
+  tracers = tracers.filter(t => t.life > 0);
+  for (const m of markers) m.life -= dt;
+  markers = markers.filter(m => m.life > 0);
+  for (const f of floaters) { f.life -= dt; f.y -= 26 * dt; }
+  floaters = floaters.filter(f => f.life > 0);
+
+  if (hintTimer > 0 && !placing) {
+    hintTimer -= dt;
+    if (hintTimer <= 0) el.hint.style.display = 'none';
+  }
+
+  checkEnd();
+  updateHUD();
+}
+
+function drawBackground() {
+  ctx.fillStyle = '#070b16';
+  ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  ctx.strokeStyle = 'rgba(70, 110, 200, 0.08)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= WORLD_W; x += 40) { ctx.moveTo(x, 0); ctx.lineTo(x, WORLD_H); }
+  for (let y = 0; y <= WORLD_H; y += 40) { ctx.moveTo(0, y); ctx.lineTo(WORLD_W, y); }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(70, 110, 200, 0.16)';
+  ctx.beginPath();
+  for (let x = 0; x <= WORLD_W; x += 200) { ctx.moveTo(x, 0); ctx.lineTo(x, WORLD_H); }
+  for (let y = 0; y <= WORLD_H; y += 200) { ctx.moveTo(0, y); ctx.lineTo(WORLD_W, y); }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(34, 230, 255, 0.25)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, WORLD_W - 2, WORLD_H - 2);
+}
+
+function ngon(x, y, r, n, rot) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = rot + i / n * Math.PI * 2;
+    pts.push([x + Math.cos(a) * r, y + Math.sin(a) * r]);
+  }
+  return pts;
+}
+function neonPoly(points, color, fillAlpha) {
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+  ctx.closePath();
+  ctx.globalAlpha = 0.18;
+  ctx.lineWidth = 7;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  if (fillAlpha > 0) {
+    ctx.globalAlpha = fillAlpha;
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+function drawGlowCircle(x, y, r, color, fillAlpha) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.globalAlpha = 0.18;
+  ctx.lineWidth = 7;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  if (fillAlpha) {
+    ctx.globalAlpha = fillAlpha;
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHQ(e, col) {
+  const pulse = 0.5 + 0.5 * Math.sin(simTime * 2 + e.id);
+  neonPoly(ngon(e.x, e.y, e.radius, 6, Math.PI / 6), col, 0.10);
+  neonPoly(ngon(e.x, e.y, e.radius * 0.55, 6, Math.PI / 6 + simTime * 0.3), col, 0.25 + pulse * 0.2);
+  ctx.beginPath();
+  ctx.arc(e.x, e.y, 5 + pulse * 2, 0, Math.PI * 2);
+  ctx.fillStyle = col;
+  ctx.globalAlpha = 0.9;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+function drawBarracks(e, col) {
+  const r = e.radius;
+  neonPoly([
+    [e.x - r, e.y - r * 0.7], [e.x + r, e.y - r * 0.7],
+    [e.x + r, e.y + r * 0.7], [e.x - r, e.y + r * 0.7],
+  ], col, 0.10);
+  ctx.beginPath();
+  ctx.moveTo(e.x - r * 0.4, e.y + r * 0.7);
+  ctx.lineTo(e.x - r * 0.4, e.y + r * 0.1);
+  ctx.lineTo(e.x + r * 0.4, e.y + r * 0.1);
+  ctx.lineTo(e.x + r * 0.4, e.y + r * 0.7);
+  ctx.globalAlpha = 0.8;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = col;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+function drawSite(e, col) {
+  const r = e.radius;
+  ctx.save();
+  ctx.setLineDash([6, 5]);
+  ctx.beginPath();
+  ctx.rect(e.x - r, e.y - r * 0.7, r * 2, r * 1.4);
+  ctx.globalAlpha = 0.8;
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = col;
+  ctx.stroke();
+  ctx.restore();
+  ctx.globalAlpha = 0.25;
+  ctx.fillStyle = col;
+  ctx.fillRect(e.x - r, e.y + r * 0.7 - r * 1.4 * e.progress, r * 2, r * 1.4 * e.progress);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = col;
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(Math.floor(e.progress * 100) + '%', e.x, e.y + 4);
+}
+function drawWorker(e, col) {
+  const r = e.radius;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.rotate(e.facing);
+  neonPoly([[r + 3, 0], [-r, -r * 0.8], [-r * 0.4, 0], [-r, r * 0.8]], col, 0.25);
+  ctx.restore();
+  if (e.carry > 0) {
+    ctx.beginPath();
+    ctx.arc(e.x, e.y - r - 5, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = NEUTRAL;
+    ctx.fill();
+  }
+}
+function drawMarine(e, col) {
+  const r = e.radius;
+  drawGlowCircle(e.x, e.y, r, col, 0.18);
+  ctx.beginPath();
+  ctx.moveTo(e.x + Math.cos(e.facing) * r * 0.4, e.y + Math.sin(e.facing) * r * 0.4);
+  ctx.lineTo(e.x + Math.cos(e.facing) * (r + 7), e.y + Math.sin(e.facing) * (r + 7));
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(e.x, e.y, 3, 0, Math.PI * 2);
+  ctx.fillStyle = '#eaffff';
+  ctx.fill();
+}
+function drawMineral(e) {
+  const f = e.amount / e.maxAmount;
+  const r = e.radius * (0.45 + 0.55 * f);
+  const crystals = [[0, -r * 0.9, r * 0.5], [-r * 0.7, r * 0.3, r * 0.42], [r * 0.7, r * 0.35, r * 0.38]];
+  for (const c of crystals) {
+    neonPoly(ngon(e.x + c[0], e.y + c[1], c[2], 5, 0.3), NEUTRAL, 0.35);
+  }
+}
+function drawHealthBar(e) {
+  if (e.type === 'mineral') return;
+  const show = e.hp < e.maxHp || selected.has(e.id) || e.type === 'hq' || e.type === 'barracks' || e.type === 'site';
+  if (!show) return;
+  const w = Math.max(30, e.radius * 2);
+  const h = 4;
+  const x = e.x - w / 2, y = e.y - e.radius - 12;
+  const f = clamp(e.hp / e.maxHp, 0, 1);
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
+  ctx.fillStyle = f > 0.5 ? '#4dff88' : f > 0.25 ? '#ffd166' : '#ff2a4d';
+  ctx.fillRect(x, y, w * f, h);
+  ctx.globalAlpha = 1;
+}
+function drawQueue(e) {
+  const job = e.queue[0];
+  const f = clamp(job.time / job.duration, 0, 1);
+  ctx.beginPath();
+  ctx.arc(e.x, e.y, e.radius + 6, -Math.PI / 2, -Math.PI / 2 + f * Math.PI * 2);
+  ctx.strokeStyle = teamColor(e.team);
+  ctx.lineWidth = 3;
+  ctx.globalAlpha = 0.9;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  if (e.queue.length > 1) {
+    ctx.fillStyle = teamColor(e.team);
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('\u00d7' + e.queue.length, e.x, e.y + e.radius + 18);
+  }
+}
+function drawEntity(e) {
+  const col = teamColor(e.team);
+  if (selected.has(e.id) && e.type !== 'mineral') {
+    const pulse = 0.55 + 0.45 * Math.sin(simTime * 6);
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.radius + 8, 0, Math.PI * 2);
+    ctx.globalAlpha = 0.4 + 0.4 * pulse;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#4dff88';
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  switch (e.type) {
+    case 'hq': drawHQ(e, col); break;
+    case 'barracks': drawBarracks(e, col); break;
+    case 'site': drawSite(e, col); break;
+    case 'worker': drawWorker(e, col); break;
+    case 'marine': drawMarine(e, col); break;
+    case 'mineral': drawMineral(e); break;
+  }
+  drawHealthBar(e);
+  if (e.queue && e.queue.length) drawQueue(e);
+}
+
+function drawMarkers() {
+  for (const m of markers) {
+    const t = 1 - m.life / m.max;
+    const a = m.life / m.max;
+    ctx.globalAlpha = a;
+    if (m.type === 'move') {
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, 8 + t * 26, 0, Math.PI * 2);
+      ctx.strokeStyle = '#4dff88';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, 3, 0, Math.PI * 2);
+      ctx.fillStyle = '#4dff88';
+      ctx.fill();
+    } else if (m.type === 'attack') {
+      const r = 14 + Math.sin(t * Math.PI * 3) * 3;
+      ctx.strokeStyle = '#ff2a4d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      for (let i = 0; i < 4; i++) {
+        const ang = i * Math.PI / 2;
+        ctx.moveTo(m.x + Math.cos(ang) * (r + 3), m.y + Math.sin(ang) * (r + 3));
+        ctx.lineTo(m.x + Math.cos(ang) * (r + 9), m.y + Math.sin(ang) * (r + 9));
+      }
+      ctx.stroke();
+    } else if (m.type === 'mine') {
+      ctx.strokeStyle = NEUTRAL;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, 8 + t * 18, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function drawEffects() {
+  for (const t of tracers) {
+    ctx.globalAlpha = t.life / t.max;
+    ctx.strokeStyle = t.color;
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(t.x1, t.y1); ctx.lineTo(t.x2, t.y2); ctx.stroke();
+    ctx.globalAlpha = (t.life / t.max) * 0.3;
+    ctx.lineWidth = 7;
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 12px system-ui, sans-serif';
+  for (const f of floaters) {
+    ctx.globalAlpha = Math.max(0, f.life / f.max);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawGhost() {
+  if (!placing || !ghost) return;
+  const r = STATS.barracks.radius;
+  const col = ghost.valid ? '#4dff88' : '#ff2a4d';
+  ctx.globalAlpha = 0.5;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath();
+  ctx.rect(ghost.x - r, ghost.y - r * 0.7, r * 2, r * 1.4);
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 0.12;
+  ctx.fillStyle = col;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function render() {
+  ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  ctx.fillStyle = '#04060c';
+  ctx.fillRect(0, 0, view.cw, view.ch);
+  ctx.save();
+  ctx.translate(view.ox, view.oy);
+  ctx.scale(view.scale, view.scale);
+
+  drawBackground();
+  drawMarkers();
+  for (const e of entities) if (e.type === 'mineral' && !e.dead) drawEntity(e);
+  for (const e of entities) if ((e.type === 'hq' || e.type === 'barracks' || e.type === 'site') && !e.dead) drawEntity(e);
+  for (const e of entities) if ((e.type === 'worker' || e.type === 'marine') && !e.dead) drawEntity(e);
+  drawEffects();
+  drawGhost();
+
+  ctx.restore();
+
+  if (ptr && ptr.boxing) {
+    const x = Math.min(ptr.sx, ptr.x), y = Math.min(ptr.sy, ptr.y);
+    const w = Math.abs(ptr.x - ptr.sx), h = Math.abs(ptr.y - ptr.sy);
+    ctx.fillStyle = 'rgba(77, 255, 136, 0.08)';
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#4dff88';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x, y, w, h);
+  }
+}
+
+function screenToWorld(sx, sy) {
+  return { x: (sx - view.ox) / view.scale, y: (sy - view.oy) / view.scale };
+}
+function entityAt(wx, wy) {
+  let best = null, bd = Infinity;
+  for (const e of entities) {
+    if (e.dead) continue;
+    const hitR = Math.max(e.radius + 10, 26 / view.scale);
+    const d = Math.hypot(e.x - wx, e.y - wy);
+    if (d < hitR && d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+
+function onSelectionChanged() {
+  updateActionBar();
+}
+function handleTap(w) {
+  const hit = entityAt(w.x, w.y);
+  if (hit) {
+    if (hit.type === 'mineral') {
+      const workers = selectedEntities().filter(e => e.type === 'worker');
+      if (workers.length) {
+        workers.forEach(wk => wk.orderMine(hit));
+        marker(hit.x, hit.y, 'mine');
+      }
+      return;
+    }
+    if (hit.type === 'site' && hit.team === PLAYER) {
+      const workers = selectedEntities().filter(e => e.type === 'worker');
+      if (workers.length) {
+        workers.forEach(wk => wk.orderBuild(hit));
+        marker(hit.x, hit.y, 'move');
+        return;
+      }
+    }
+    if (hit.team === PLAYER) {
+      selected = new Set([hit.id]);
+      onSelectionChanged();
+      return;
+    }
+    const army = selectedEntities().filter(e => e.type === 'marine');
+    if (army.length) {
+      army.forEach(m => m.orderAttack(hit));
+      marker(hit.x, hit.y, 'attack');
+    }
+    return;
+  }
+  if (mode === 'move') {
+    const movers = selectedEntities().filter(e => e.type === 'worker' || e.type === 'marine');
+    if (movers.length) {
+      formationMove(movers, w.x, w.y);
+      marker(w.x, w.y, 'move');
+      return;
+    }
+  }
+  if (selected.size) { selected = new Set(); onSelectionChanged(); }
+}
+
+function updateGhost(sx, sy) {
+  const w = screenToWorld(sx, sy);
+  ghost = { x: w.x, y: w.y, valid: canPlace(w.x, w.y, STATS.barracks.radius) };
+}
+function finishBox(p) {
+  const a = screenToWorld(Math.min(p.sx, p.x), Math.min(p.sy, p.y));
+  const b = screenToWorld(Math.max(p.sx, p.x), Math.max(p.sy, p.y));
+  if ((b.x - a.x) < 4 && (b.y - a.y) < 4) return;
+  const next = new Set();
+  for (const e of entities) {
+    if (e.dead || e.team !== PLAYER) continue;
+    if (e.type !== 'worker' && e.type !== 'marine') continue;
+    if (e.x >= a.x && e.x <= b.x && e.y >= a.y && e.y <= b.y) next.add(e.id);
+  }
+  selected = next;
+  onSelectionChanged();
+}
+function cancelPlacing() {
+  placing = null;
+  ghost = null;
+  el.hint.style.display = 'none';
+  updateActionBar();
+}
+function tryPlace(w) {
+  if (!placing) return;
+  if (!canPlace(w.x, w.y, STATS.barracks.radius)) return;
+  const worker = byId.get(placing.workerId);
+  if (!worker || worker.dead || minerals[PLAYER] < STATS.barracks.cost) {
+    cancelPlacing();
+    return;
+  }
+  minerals[PLAYER] -= STATS.barracks.cost;
+  const s = addEntity(new Site(PLAYER, w.x, w.y, 'barracks'));
+  worker.orderBuild(s);
+  cancelPlacing();
+}
+
+canvas.addEventListener('pointerdown', (ev) => {
+  if (gameOver || ptr) return;
+  canvas.setPointerCapture(ev.pointerId);
+  ptr = { id: ev.pointerId, sx: ev.clientX, sy: ev.clientY, x: ev.clientX, y: ev.clientY, moved: false, boxing: false };
+  if (placing) updateGhost(ev.clientX, ev.clientY);
+});
+canvas.addEventListener('pointermove', (ev) => {
+  if (!ptr || ev.pointerId !== ptr.id) return;
+  ptr.x = ev.clientX; ptr.y = ev.clientY;
+  if (!ptr.moved && Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy) > 12) {
+    ptr.moved = true;
+    const w = screenToWorld(ptr.sx, ptr.sy);
+    if (!placing && (mode === 'box' || !entityAt(w.x, w.y))) ptr.boxing = true;
+  }
+  if (placing) updateGhost(ev.clientX, ev.clientY);
+});
+canvas.addEventListener('pointerup', (ev) => {
+  if (!ptr || ev.pointerId !== ptr.id) return;
+  const p = ptr;
+  ptr = null;
+  if (gameOver) return;
+  if (placing) {
+    tryPlace(screenToWorld(p.x, p.y));
+    ghost = null;
+    return;
+  }
+  if (p.boxing) { finishBox(p); return; }
+  if (!p.moved) handleTap(screenToWorld(p.sx, p.sy));
+});
+canvas.addEventListener('pointercancel', () => { ptr = null; ghost = null; });
+document.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+const hudCache = { m: -1, sel: -1 };
+function updateHUD() {
+  if (hudCache.m !== minerals[PLAYER]) {
+    hudCache.m = minerals[PLAYER];
+    el.minerals.textContent = minerals[PLAYER];
+    updateActionBar();
+  }
+  if (hudCache.sel !== selected.size) {
+    hudCache.sel = selected.size;
+    el.selInfo.textContent = selected.size ? selected.size + ' selected' : '';
+  }
+}
+function updateActionBar() {
+  const sel = selectedEntities();
+  const single = sel.length === 1 ? sel[0] : null;
+  el.btnTrainWorker.style.display = single && single.type === 'hq' ? 'block' : 'none';
+  el.btnBuild.style.display = single && single.type === 'worker' ? 'block' : 'none';
+  el.btnTrainMarine.style.display = single && single.type === 'barracks' ? 'block' : 'none';
+  el.btnBuild.textContent = placing ? 'Cancel Build' : 'Build Barracks (150)';
+  el.btnTrainWorker.classList.toggle('disabled', minerals[PLAYER] < STATS.worker.cost);
+  el.btnTrainMarine.classList.toggle('disabled', minerals[PLAYER] < STATS.marine.cost);
+  el.btnBuild.classList.toggle('disabled', !placing && minerals[PLAYER] < STATS.barracks.cost);
+}
+
+el.btnArmy.addEventListener('click', () => {
+  const army = entities.filter(e => !e.dead && e.team === PLAYER && e.type === 'marine');
+  selected = new Set(army.map(e => e.id));
+  onSelectionChanged();
+});
+el.btnWorker.addEventListener('click', () => {
+  let workers = entities.filter(e => !e.dead && e.team === PLAYER && e.type === 'worker');
+  const idle = workers.filter(w => w.state === 'idle');
+  if (idle.length) workers = idle;
+  selected = new Set(workers.map(e => e.id));
+  onSelectionChanged();
+});
+el.btnTrainWorker.addEventListener('click', () => {
+  const sel = selectedEntities();
+  if (sel.length !== 1 || sel[0].type !== 'hq') return;
+  const hq = sel[0];
+  if (minerals[PLAYER] < STATS.worker.cost || hq.queue.length >= 5) return;
+  if (countUnits(PLAYER) >= UNIT_CAP) return;
+  minerals[PLAYER] -= STATS.worker.cost;
+  hq.queue.push({ type: 'worker', time: 0, duration: STATS.worker.trainTime });
+  updateActionBar();
+});
+el.btnTrainMarine.addEventListener('click', () => {
+  const sel = selectedEntities();
+  if (sel.length !== 1 || sel[0].type !== 'barracks') return;
+  const b = sel[0];
+  if (minerals[PLAYER] < STATS.marine.cost || b.queue.length >= 5) return;
+  if (countUnits(PLAYER) >= UNIT_CAP) return;
+  minerals[PLAYER] -= STATS.marine.cost;
+  b.queue.push({ type: 'marine', time: 0, duration: STATS.marine.trainTime });
+  updateActionBar();
+});
+el.btnBuild.addEventListener('click', () => {
+  if (placing) { cancelPlacing(); return; }
+  const sel = selectedEntities();
+  if (sel.length !== 1 || sel[0].type !== 'worker') return;
+  if (minerals[PLAYER] < STATS.barracks.cost) return;
+  placing = { workerId: sel[0].id };
+  showHint('Tap valid ground to place the Barracks. Tap "Cancel Build" to abort.', 0);
+  updateActionBar();
+});
+el.btnMode.addEventListener('click', () => {
+  mode = mode === 'move' ? 'box' : 'move';
+  el.btnMode.textContent = 'Mode: ' + (mode === 'move' ? 'MOVE' : 'BOX');
+});
+el.btnReplay.addEventListener('click', () => location.reload());
+
+let lastTs = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (!lastTs) lastTs = ts;
+  let dt = (ts - lastTs) / 1000;
+  lastTs = ts;
+  dt = Math.min(dt, 0.05);
+  if (!gameOver) update(dt);
+  render();
+}
+
+function init() {
+  resize();
+  addEntity(new HQ(PLAYER, 150, 350));
+  addEntity(new HQ(ENEMY, 850, 350));
+  const patches = [[275, 275], [275, 350], [275, 425], [350, 290], [350, 350], [350, 410]];
+  for (const p of patches) {
+    addEntity(new MineralPatch(p[0], p[1]));
+    addEntity(new MineralPatch(WORLD_W - p[0], p[1]));
+  }
+  for (let i = 0; i < 4; i++) {
+    const wy = 310 + (i % 2) * 80;
+    const wx = 195 + Math.floor(i / 2) * 34;
+    addEntity(new Worker(PLAYER, wx, wy));
+    addEntity(new Worker(ENEMY, WORLD_W - wx, wy));
+  }
+  updateActionBar();
+  showHint('Select your workers (\u26cf Worker) and tap a mineral patch to start mining!', 10);
+  requestAnimationFrame(frame);
+}
+
+window.__rts = {
+  entities: () => entities,
+  minerals: () => minerals.slice(),
+  selected: () => Array.from(selected),
+  gameOver: () => gameOver,
+};
+
+init();
+})();
+</script>
+</body>
+</html>
